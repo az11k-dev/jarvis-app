@@ -16,7 +16,7 @@ This is the core version focusing on voice input and intelligent response.
 
 - 👂 **Wake word, hands-free** – Just say _«Джарвис, …»_ / _"Jarvis, …"_. No buttons. The command can follow the wake word in the same breath
 - 🗨️ **Only when addressed** – JARVIS reacts only to phrases that start with its name, detects when you stop talking and answers. Say just «Джарвис» and it replies «Слушаю, сэр» and takes your next phrase as the command
-- ✋ **Interrupt anytime** – Tap the arc reactor to cut JARVIS off, cancel, or start talking
+- ✋ **Interrupt anytime** – Say _«Джарвис, …»_ or _«стоп»_ over JARVIS and he stops mid-sentence to listen; chatting with someone else doesn't interrupt him (Android). Or tap the arc reactor to cut him off, cancel, or start talking
 - 🧠 **Tool-calling brain** – OpenAI Responses API with function calling and built-in web search for live facts, weather and news
 - 🔊 **Neural JARVIS voice** – On-device Piper voices (Ruslan for Russian, Alan for English), synthesized and played sentence by sentence. Falls back to the device voice while a model is downloading and on iOS
 - 👁️ **Vision** – _«Джарвис, что это?»_, _"Jarvis, read this"_, _«переведи табличку»_: JARVIS opens its scanner HUD, takes the shot by itself once the focus settles and reports what it sees — objects, products, plants, text read aloud or translated. Say "from the gallery" to analyse an existing photo

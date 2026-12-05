@@ -46,6 +46,20 @@ export class VoiceActivityDetector {
     this.ignoreMs = 0;
   }
 
+  /**
+   * Starts an utterance with audio already judged to be speech: the user
+   * talked over JARVIS (barge-in). The end of it is found as usual.
+   */
+  beginSpeech(chunks, sampleRate) {
+    this.reset();
+    this.inSpeech = true;
+    this.chunks = [...chunks];
+    this.speechMs = chunks.reduce(
+      (ms, c) => ms + (c.length / sampleRate) * 1000,
+      0
+    );
+  }
+
   /** Ignore audio for a while (e.g. right after the speaker stops). */
   ignoreFor(ms) {
     this.ignoreMs = Math.max(this.ignoreMs, ms);

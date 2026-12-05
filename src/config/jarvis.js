@@ -83,6 +83,52 @@ export const VAD = {
   echoGuardMs: 350,
 };
 
+// Barge-in: the user talks over JARVIS and he stops to listen. The echo
+// canceller (MIC_PROCESSING) removes most of his own voice from the mic,
+// but not all of it, so speech during a reply must be clearly louder than
+// what is left of his voice.
+export const BARGE_IN = {
+  enabled: true,
+  // From his first sound on the mic (the speaker starts ~0.5 s after the
+  // player does), the mic is only listened to for this long, to learn how
+  // loud his leftover echo is. No sound of him within learnCapMs of the
+  // player starting: the echo canceller removed it all.
+  learnMs: 1200,
+  learnCapMs: 1500,
+  // His echo level: the echoRank-th loudest 250 ms window of the last
+  // echoWindowMs. Measured on a test phone at low volume: his peaks -39..-45 dB,
+  // the user talking over him -34..-37 dB.
+  echoWindowMs: 5000,
+  echoRank: 3,
+  // Speech must be this many dB above that (and above the room's own speech
+  // threshold, see VAD) for triggerMs to cut him off: a cough or a knock on
+  // the table is shorter. Dips up to gapMs (between syllables) don't count.
+  marginDb: 5,
+  triggerMs: 300,
+  gapMs: 100,
+  // Audio kept from before the user was detected, so the start of what they
+  // said reaches the transcript.
+  preRollMs: 600,
+  // Loud speech over him is only a candidate: the on-device recognizer
+  // checks its first checkMs (less if it ends: checkQuietMs of quiet), and
+  // only a phrase that opens with the wake word or a stop word (stopWord)
+  // stops him. Anything else (the user talking to someone in the room)
+  // never leaves the phone, and he carries on.
+  checkMs: 1200,
+  checkQuietMs: 400,
+  // His voice garbles the on-device transcript («Джарвис, стой» → «Джарой»):
+  // over his voice, a word that merely starts like the wake word counts,
+  // anywhere in the phrase (its start may have gone to an earlier check).
+  wakeStart: /^(?:дж[аеэ]р|jar|ж[аеэ]рв|ч[аеэ]рл)/i,
+  // «топ»: «стоп» with its «с» lost under his voice.
+  stopWord:
+    /^(?:стоп|топ|стой|хватит|тихо|замолчи|молчи|подожди|погоди|stop|enough|quiet|wait|toxta|bas|jim)$/i,
+  // A whole phrase like this just stops him; nothing goes to the model.
+  // Matched without apostrophes (to‘xta → toxta).
+  stopPattern:
+    /^(?:стоп|стой|хватит|тихо|замолчи|молчи|подожди|погоди|stop|enough|quiet|wait|hold on|shut up|be quiet|toxta|bas|jim)(?:\s+(?:please|пожалуйста|джарвис|jarvis))*$/i,
+};
+
 // Photos for analyze_image. JPEG quality keeps uploads to ~1–2 MB.
 export const VISION_PHOTO_QUALITY = 0.5;
 

@@ -4,10 +4,18 @@ import {
 } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import * as Background from '../../modules/jarvis-background';
+import {
+  BargeInDetector,
+  isSelfEcho,
+  isStopPhrase,
+  mentionsWake,
+  startsWithStop,
+} from '../audio/bargeIn';
 import { VoiceActivityDetector } from '../audio/vad';
 import { encodeWav } from '../audio/wav';
 import {
   ACK_PHRASES,
+  BARGE_IN,
   CONVERSATION_QUESTION_WINDOW_MS,
   CONVERSATION_WINDOW_MS,
   FOLLOW_UP_WINDOW_MS,
@@ -236,6 +244,11 @@ export class JarvisEngine {
   recorder = null; // (samples, sampleRate) while recordAmbient() runs
   sosPending = false; // the SOS countdown is running (or being announced)
   sosTimer = null;
+  // While he speaks with the mic open: { detector, next, text }. See
+  // speak() — the user talking over him stops him (barge-in).
+  bargeIn = null;
+  // The reply the user just cut off, until their phrase is handled.
+  interrupted = null;
 
   snapshot = {
     status: 'off',
@@ -259,6 +272,8 @@ export class JarvisEngine {
       onSpeechStart: () => this.handleSpeechStart(),
       onSpeechEnd: (utterance) => this.handleSpeechEnd(utterance),
     });
+    voiceOutput.onPlaybackStart = () =>
+      this.bargeIn?.detector.playbackStarted();
   }
 
   // ── store plumbing (for useSyncExternalStore) ─────────────────────────
@@ -554,7 +569,8 @@ export class JarvisEngine {
     this.brain.note(note);
     this.addMessage('jarvis', text);
     try {
-      await this.say(text);
+      // Talking over it stops it; what was said still needs the wake word.
+      await this.say(text, { bargeIn: 'standby' });
     } finally {
       if (turn === this.turn) this.busy = false;
     }
@@ -565,8 +581,12 @@ export class JarvisEngine {
   async announce(text) {
     this.addMessage('jarvis', text);
     if (this.status === 'thinking' || this.status === 'speaking') return;
-    const previous = await this.say(text);
-    this.resumeAfterSpeaking(previous);
+    const turn = this.turn;
+    const previous = await this.say(text, {
+      bargeIn: this.status === 'listening' ? 'listening' : 'standby',
+    });
+    // Cut off by the user, who is still talking: leave the mic to them.
+    if (turn === this.turn) this.resumeAfterSpeaking(previous);
   }
 
   // ── state transitions ─────────────────────────────────────────────────
@@ -612,6 +632,8 @@ export class JarvisEngine {
     this.abort?.abort();
     this.abort = null;
     this.busy = false;
+    if (__DEV__ && this.bargeIn) this.logBargeIn(this.bargeIn, 'cancelled');
+    this.bargeIn = null;
     voiceOutput.stop();
   }
 
@@ -630,11 +652,155 @@ export class JarvisEngine {
     else this.enterListening(windowMs);
   }
 
-  async say(text, options) {
+  /** `options.bargeIn`: see speak(). */
+  async say(text, { bargeIn, ...options } = {}) {
     const previous = this.status;
     if (previous !== 'off') this.set({ status: 'speaking' });
-    await voiceOutput.speak(text, options);
+    await this.speak(text, bargeIn, options);
     return previous;
+  }
+
+  /**
+   * Speaks; with `bargeIn` ('listening' | 'standby') the mic stays open and
+   * the user talking over him stops him: the turn is cancelled and what
+   * they say is heard in that state (standby still needs the wake word).
+   */
+  async speak(text, bargeIn, options) {
+    const armed = bargeIn &&
+      this.canBargeIn() && {
+        detector: new BargeInDetector(),
+        next: bargeIn,
+        text,
+      };
+    this.bargeIn = armed || null;
+    try {
+      await voiceOutput.speak(text, options);
+    } finally {
+      if (armed && this.bargeIn === armed) {
+        this.bargeIn = null;
+        if (__DEV__) this.logBargeIn(armed, 'not interrupted');
+      }
+    }
+  }
+
+  canBargeIn() {
+    return (
+      BARGE_IN.enabled &&
+      !this.sosPending &&
+      this.snapshot.settings.micEnabled &&
+      !!this.stream?.isStreaming &&
+      // Without it there is no way to tell «Джарвис, стоп» from chatter.
+      localSpeech.sttReady
+    );
+  }
+
+  /** Dev: how loud his echo and the mic got, to tune BARGE_IN. */
+  logBargeIn({ detector }, outcome) {
+    const { maxEchoDb, maxDb, trace } = detector.stats;
+    console.log(
+      `[barge] ${outcome}: echo max ${maxEchoDb.toFixed(1)} dB, mic max ${maxDb.toFixed(1)} dB, room threshold ${this.roomThresholdDb().toFixed(1)} dB`
+    );
+    // mic level / echo estimate, per 250 ms
+    console.log(`[barge] trace ${trace.join(' ')}`);
+  }
+
+  roomThresholdDb() {
+    return this.vad.noiseFloorDb === null
+      ? VAD.minThresholdDb
+      : this.vad.thresholdDb;
+  }
+
+  /**
+   * Mic audio while he speaks. Loud speech becomes a candidate: its audio is
+   * collected (he keeps talking) until the on-device check can run.
+   */
+  hearOverSpeech(samples, sampleRate) {
+    const armed = this.bargeIn;
+    const hit = armed.detector.process(
+      samples,
+      sampleRate,
+      this.roomThresholdDb()
+    );
+    const candidate = armed.candidate;
+    if (!candidate) {
+      if (hit) {
+        armed.candidate = {
+          chunks: hit.chunks,
+          sampleRate,
+          ms:
+            hit.chunks.reduce((ms, c) => ms + c.length, 0) /
+            (sampleRate / 1000),
+          quietMs: 0,
+          checking: false,
+          db: hit.db,
+          thresholdDb: hit.thresholdDb,
+        };
+      }
+      return;
+    }
+    // The rest of the phrase is kept while the check runs, too.
+    candidate.chunks.push(samples);
+    if (candidate.checking) return;
+    const durationMs = (samples.length / sampleRate) * 1000;
+    candidate.ms += durationMs;
+    candidate.quietMs = armed.detector.lastLoud
+      ? 0
+      : candidate.quietMs + durationMs;
+    if (
+      candidate.ms >= BARGE_IN.checkMs ||
+      candidate.quietMs >= BARGE_IN.checkQuietMs
+    ) {
+      this.checkBargeIn(armed);
+    }
+  }
+
+  /**
+   * On the device only: does the phrase open with the wake word or a stop
+   * word (and isn't his own voice)? Then he stops; else he carries on.
+   */
+  async checkBargeIn(armed) {
+    const candidate = armed.candidate;
+    candidate.checking = true;
+    let text = '';
+    try {
+      text = await localSpeech.transcribe(
+        encodeWav(candidate.chunks, candidate.sampleRate)
+      );
+    } catch {
+      // recognizer busy or failed: treat as not for him
+    }
+    if (this.bargeIn !== armed) return; // the reply ended meanwhile
+    const own = isSelfEcho(text, armed.text);
+    const forHim =
+      !own &&
+      !isNoise(text) &&
+      (parseWakeWord(text) !== null ||
+        mentionsWake(text) ||
+        startsWithStop(text));
+    if (__DEV__) {
+      console.log(
+        `[barge] heard ${candidate.db.toFixed(1)} dB > ${candidate.thresholdDb.toFixed(1)} dB: «${text}» -> ${forHim ? 'stop' : own ? 'own echo' : 'not for him'}`
+      );
+    }
+    if (forHim) {
+      this.interruptSpeech(candidate);
+    } else {
+      armed.candidate = null;
+      armed.detector.rearm();
+    }
+  }
+
+  /** The user spoke to him over his voice: stop, and hear them out. */
+  interruptSpeech({ chunks, sampleRate }) {
+    const armed = this.bargeIn;
+    this.bargeIn = null;
+    if (__DEV__) this.logBargeIn(armed, 'interrupted');
+    this.cancelTurn(); // stops the voice; a read-back cut off can't be confirmed
+    this.interrupted = { text: armed.text };
+    if (armed.next === 'listening') this.enterListening();
+    else this.enterStandby();
+    this.vad.beginSpeech(chunks, sampleRate);
+    this.handleSpeechStart();
   }
 
   // ── audio pipeline ────────────────────────────────────────────────────
@@ -642,6 +808,14 @@ export class JarvisEngine {
   handleBuffer = (buffer) => {
     if (this.recorder && buffer.channels === 1) {
       this.recorder(new Int16Array(buffer.data.slice(0)), buffer.sampleRate);
+    }
+    if (this.bargeIn) {
+      if (buffer.channels !== 1) return;
+      this.hearOverSpeech(
+        new Int16Array(buffer.data.slice(0)),
+        buffer.sampleRate
+      );
+      return;
     }
     const status = this.status;
     if ((status !== 'standby' && status !== 'listening') || this.busy) return;
@@ -660,6 +834,8 @@ export class JarvisEngine {
     this.speechEndedAt = Date.now();
     this.set({ userSpeaking: false });
     if (this.sosPending) return this.hearDuringCountdown(utterance);
+    const interrupted = this.interrupted;
+    this.interrupted = null;
     const wasListening = this.status === 'listening';
     if (!utterance) {
       if (wasListening) this.resumeListening();
@@ -732,6 +908,26 @@ export class JarvisEngine {
       }
       engaged = true;
       this.lang = speechLanguage(text, this.lang);
+
+      if (interrupted) {
+        // The echo canceller let his own voice through: not the user.
+        if (isSelfEcho(text, interrupted.text)) {
+          if (__DEV__) console.log(`[barge] own echo, ignored: ${text}`);
+          this.busy = false;
+          if (wasListening) this.resumeListening();
+          return;
+        }
+        // «Стоп», "enough": he has stopped; nothing to ask the model.
+        if (isStopPhrase(text)) {
+          this.addMessage('user', text);
+          this.busy = false;
+          if (wasListening) this.resumeListening();
+          else this.enterStandby();
+          return;
+        }
+        // The model thinks the whole reply was heard; it wasn't.
+        this.brain.note('(The user cut that reply off mid-sentence.)');
+      }
       if (rest?.length === 0) {
         // Just "Jarvis" — acknowledge and listen for the command.
         this.addMessage('user', text);
@@ -739,7 +935,7 @@ export class JarvisEngine {
         const options = ACK_PHRASES[lang];
         const ack = options[Math.floor(Math.random() * options.length)];
         this.addMessage('jarvis', ack);
-        await this.say(ack, { cacheable: true });
+        await this.say(ack, { cacheable: true, bargeIn: 'listening' });
         if (turn !== this.turn) return;
         this.busy = false;
         this.resumeAfterSpeaking();
@@ -870,7 +1066,7 @@ export class JarvisEngine {
     this.addMessage('error', e.message);
     this.set({ activity: null });
     const [ru, en] = FAILURE_SPEECH[failureKind(e)];
-    await this.say(this.lang === 'ru' ? ru : en);
+    await this.say(this.lang === 'ru' ? ru : en, { bargeIn: 'listening' });
     if (turn === this.turn) this.resumeAfterSpeaking();
   }
 
@@ -912,7 +1108,7 @@ export class JarvisEngine {
     if (reply.text) {
       this.addMessage('jarvis', cleanForSpeech(reply.text));
       this.set({ status: 'speaking', activity: null });
-      await voiceOutput.speak(reply.text);
+      await this.speak(reply.text, 'listening');
       if (turn !== this.turn) return;
     }
 

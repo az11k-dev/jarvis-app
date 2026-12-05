@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Interrupt JARVIS by voice (barge-in): say «Джарвис, …» or «стоп» / «стой» over him and he stops mid-sentence to listen; «стоп» alone just silences him. Other talk in the room doesn't interrupt him and never leaves the phone (checked on-device). Android
 - Hands-free mode: wake word «Джарвис» / "Jarvis", automatic end-of-speech detection, replies only to phrases that start with the wake word, tap-to-interrupt
 - On-device voice activity detection over the raw microphone stream (adaptive noise floor, pre-roll)
 - OpenAI Responses API with function calling and built-in web search, replacing text-command parsing

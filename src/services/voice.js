@@ -64,6 +64,9 @@ class VoiceOutput {
   voice = DEFAULT_VOICE;
   generation = 0;
   stopCurrent = null;
+  // Called each time audio actually starts coming out of the speaker (the
+  // engine starts listening for barge-in from then, not from synthesis).
+  onPlaybackStart = null;
 
   setVoice(voice) {
     this.voice = voice || DEFAULT_VOICE;
@@ -181,6 +184,7 @@ class VoiceOutput {
       watchdog = setTimeout(finish, 60000);
       this.stopCurrent = finish;
       player.play();
+      this.onPlaybackStart?.();
     });
   }
 
@@ -195,6 +199,7 @@ class VoiceOutput {
         voice: sameLanguage ? custom.id : undefined,
         rate: 0.95,
         pitch: 1.0,
+        onStart: () => this.onPlaybackStart?.(),
         onDone: resolve,
         onStopped: resolve,
         onError: resolve,
